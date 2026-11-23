@@ -217,8 +217,12 @@ def extract_rules(state: AgentState):
         "attempt_count": attempt_count,
         "model_ok": True,
         "retryable": False,
+<<<<<<< HEAD
         "model_error": "",
         "model_error_type": ""
+=======
+        "model_error": ""
+>>>>>>> origin/master
     }
 
 

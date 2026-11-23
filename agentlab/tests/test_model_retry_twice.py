@@ -75,6 +75,10 @@ def test_model_retry_then_success(monkeypatch,caplog):
     # 12. warning日志的数量为1
     assert len(records_warning) ==1
     # 13， error日志数量为0
+<<<<<<< HEAD
     assert len(records_error) == 0
     # 14. error_type为空
     assert result["model_error_type"] == ""
+=======
+    assert len(records_error) == 0
+>>>>>>> origin/master
