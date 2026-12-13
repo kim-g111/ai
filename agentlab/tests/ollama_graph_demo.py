@@ -1,5 +1,9 @@
 import uuid
-from logging import exception
+
+import httpx
+
+import time
+
 from typing import TypedDict, NotRequired
 
 import logging
@@ -60,7 +64,10 @@ class AgentState(TypedDict):
     retryable: NotRequired[bool]
     # 日志的trace_id
     trace_id: NotRequired[str]
-
+    # 增加记录delay的时间
+    last_retry_delay_seconds: NotRequired[float]
+    # 增加限制当前进程的执行时间
+    deadline_monotonic: NotRequired[float]
 # ========================================
 # 3. 创建本地大模型对象
 # ========================================
@@ -70,7 +77,16 @@ llm = ChatOllama(
     base_url="http://127.0.0.1:11434",
     temperature=0,
     reasoning=False,
-    num_ctx=4096
+    num_ctx=4096,
+
+    client_kwargs = {
+        "timeout": httpx.Timeout(
+            connect=5.0,
+            read=120.0,
+            write=10.0,
+            pool=5.0
+        )
+    }
 )
 
 
@@ -90,7 +106,7 @@ structured_llm = llm.with_structured_output(
 # ========================================
 
 def extract_rules(state: AgentState):
-
+    deadline = state.get("deadline_monotonic")
     attempt_count = state.get("attempt_count", 0) #后续加入
     max_attempts = state.get("max_attempts", 3)
     requirement = state["requirement"]
@@ -119,7 +135,17 @@ def extract_rules(state: AgentState):
         )
     ]
 
-    # 调用本地模型
+    # 如果已经超过截止时间，不再发起模型调用
+    if deadline is not None and now_monotonic() >= deadline:
+        return {
+            "rules": [],
+            "attempt_count": attempt_count,
+            "model_ok": False,
+            "retryable": False,
+            "model_error": "任务时间预算已耗尽",
+            "model_error_type": "time_budget_exhausted"
+        }
+    # 超过最大次数不应重试
     if attempt_count >= max_attempts:
         return {
             "rules": [],
@@ -129,6 +155,7 @@ def extract_rules(state: AgentState):
             "retryable": False
         }
     attempt_count += 1
+    # 调用本地模型
     try:
         response = structured_llm.invoke(messages)
     except Exception as e:
@@ -217,15 +244,16 @@ def extract_rules(state: AgentState):
         "attempt_count": attempt_count,
         "model_ok": True,
         "retryable": False,
-<<<<<<< HEAD
+
         "model_error": "",
-        "model_error_type": ""
-=======
+        "model_error_type": "",
         "model_error": ""
->>>>>>> origin/master
     }
 
+def now_monotonic() -> float:
+    return time.monotonic()
 
+# 判断extract_rules后应该走向哪一步
 def route_after_extract(state: AgentState):
     max_times = state["max_attempts"]
 
@@ -237,6 +265,17 @@ def route_after_extract(state: AgentState):
         return "model_error"
 
     if state["attempt_count"] < max_times:
+        deadline = state.get("deadline_monotonic")
+
+        # 没有配置总预算时，保留原来的重试行为
+        if deadline is None:
+            return "retry"
+        remaining = deadline - now_monotonic()
+        delay = calculate_retry_delay(
+            state["attempt_count"]
+        )
+        if remaining <= delay:
+            return "model_error"
         return "retry"
 
     # 返回 validate、retry 或 model_error
@@ -255,6 +294,28 @@ def model_error_handler(state:AgentState):
     )
     return {
         "status": "模型处理失败"
+    }
+
+def sleep_before_retry(seconds: float) -> None:
+    time.sleep(seconds)
+
+def calculate_retry_delay(attempt_count: int) -> float:
+
+    return min(
+        0.5 * (2 ** (attempt_count - 1)),
+        2.0
+    )
+
+def retry_wait_node(state: AgentState):
+
+    attempt_count = state["attempt_count"]
+
+    delay = calculate_retry_delay(attempt_count)
+
+    sleep_before_retry(delay)
+
+    return {
+        "last_retry_delay_seconds": delay
     }
 
 def validate_rules_node(state: AgentState):
@@ -308,6 +369,8 @@ builder.add_node("validate_rules", validate_rules_node)
 builder.add_node("error_handler", error_handler)
 builder.add_node("success_handler", success_handler)
 builder.add_node("model_error_handler", model_error_handler)
+builder.add_node("retry_wait",retry_wait_node)
+builder.add_edge("retry_wait","extract_rules")
 builder.add_edge(START, 'extract_rules')
 builder.add_edge('model_error_handler',END)
 builder.add_edge('error_handler',END)
@@ -323,7 +386,7 @@ builder.add_conditional_edges(
     route_after_extract,
     {
         "validate":"validate_rules",
-        "retry":"extract_rules",
+        "retry":"retry_wait",
         "model_error":"model_error_handler"
     }
 )
@@ -340,7 +403,8 @@ if __name__ == "__main__":
         "trace_id": uuid.uuid4().hex,
         "requirement": "订单创建后15分钟未支付，系统自动关闭订单。",
         "attempt_count": 0,
-        "max_attempts": 3
+        "max_attempts": 3,
+        "deadline_monotonic": time.monotonic() + 10
     }
 
     result = graph.invoke(state)
